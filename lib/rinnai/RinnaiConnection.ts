@@ -109,6 +109,12 @@ export class RinnaiConnection {
 
   private initPromise: Promise<void> | null = null;
 
+  // Per zone: the setpoint still to be written, and the run writing them. See
+  // setTargetTemperature().
+  private readonly targetWanted = new Map<RinnaiZone, number>();
+
+  private readonly targetWrites = new Map<RinnaiZone, Promise<void>>();
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   constructor(logFn: (...args: any[]) => void, options: RinnaiConnectionOptions = {}) {
     const log = new Logger(logFn, options.debug ?? false);
@@ -314,7 +320,56 @@ export class RinnaiConnection {
    * truncated back to 20 and every second press of "+" appeared to do nothing.
    */
   async setTargetTemperature(value: number, zone: RinnaiZone = 'U'): Promise<void> {
-    await this.service.setTargetTemperature(Math.round(value), zone);
+    this.targetWanted.set(zone, Math.round(value));
+
+    let writes = this.targetWrites.get(zone);
+    if (!writes) {
+      writes = this.writeTargets(zone);
+      this.targetWrites.set(zone, writes);
+    }
+    await writes;
+  }
+
+  /** Whether a setTargetTemperature() for this zone is still being written. */
+  isWritingTarget(zone: RinnaiZone): boolean {
+    return this.targetWrites.has(zone);
+  }
+
+  /**
+   * Latest wins: writes the zone's most recently asked-for setpoint, then any
+   * that arrived while that write was in flight, until none is left. Every
+   * caller waits on the same run, so a superseded value settles with the one
+   * that replaced it.
+   *
+   * Each write takes one to five seconds to confirm and the queue runs them
+   * one at a time, so writing every value as asked turned a burst of +/-
+   * presses into a backlog the unit then stepped through, still changing well
+   * after the last press. It also gave an integration that sends setpoints
+   * back (Apple Home, through Homey's Matter bridge) a stream of stale values
+   * to echo, which kept the unit flipping between them for minutes.
+   */
+  //
+  // The run deregisters itself in the same tick that it finds nothing left, not
+  // in a .finally() after it: in between, a new value would join a run that has
+  // already finished and settle without ever being written. A failed write
+  // only fails the run if nothing newer is waiting - a superseded value has no
+  // one left who wants it.
+  private async writeTargets(zone: RinnaiZone): Promise<void> {
+    try {
+      for (let target = this.targetWanted.get(zone); target !== undefined;
+        target = this.targetWanted.get(zone)) {
+        this.targetWanted.delete(zone);
+        try {
+          await this.service.setTargetTemperature(target, zone);
+        } catch (error) {
+          if (!this.targetWanted.has(zone)) {
+            throw error;
+          }
+        }
+      }
+    } finally {
+      this.targetWrites.delete(zone);
+    }
   }
 
   async setOn(value: boolean): Promise<void> {

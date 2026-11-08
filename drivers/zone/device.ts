@@ -3,6 +3,7 @@
 import Homey from 'homey';
 import type { RinnaiTouchApp, RinnaiSyncableDevice } from '../../app';
 import type { RinnaiEvapControl, RinnaiMode, RinnaiZone } from '../../lib/rinnai/RinnaiConnection';
+import ReportedValues from '../../lib/ReportedValues';
 
 // Must match the rt_fan_speed capability definition (.homeycompose/capabilities).
 const FAN_SPEED_MIN = 1;
@@ -41,6 +42,9 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
 
   // Capabilities with an add/remove in flight; see syncOptionalCapability().
   private readonly capabilitiesPending = new Set<string>();
+
+  // Setpoints reported to target_temperature, to recognise them coming back.
+  private readonly reportedTargets = new ReportedValues();
 
   async onInit() {
     this.ensureOptionalListeners();
@@ -258,8 +262,21 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
       this.syncOptionalCapability('rt_prewet', isEvap);
       this.syncOptionalCapability('rt_comfort_level', isEvap);
     }
+    // A change the unit reports is expected straight back at the listener; see
+    // ReportedValues. Only an actual change is recorded: an unchanged value
+    // sends nothing to come back.
+    //
+    // Not reported at all while a write for this zone is in flight. Until it
+    // lands the unit still holds the old setpoint, and reporting that put the
+    // old value back over the one just asked for - on screen, and to anything
+    // mirroring the device, which could send it back and write it again.
     const targetTemp = rinnai.getTargetTemperature(zone);
-    if (targetTemp !== undefined) {
+    if (targetTemp !== undefined && !rinnai.isWritingTarget(zone)) {
+      if (this.hasCapability('target_temperature')
+        && !this.capabilitiesPending.has('target_temperature')
+        && this.getCapabilityValue('target_temperature') !== targetTemp) {
+        this.reportedTargets.reported(targetTemp);
+      }
       this.setOptionalValue('target_temperature', targetTemp);
     }
     this.setOptionalValue('rt_evap_control', rinnai.getEvapControl() ?? null);
@@ -342,9 +359,23 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
     // detail thermostat UI respects that, but the Homey dashboard widget's
     // +/- arrows ignore it and always step by 0.5. That's a platform bug,
     // not something fixable here: https://github.com/athombv/homey-apps-sdk-issues/issues/448
+    // Logged on the way in and out: a setpoint loop showed up only as commands
+    // going out, with nothing saying what was asking for them, or how long the
+    // asks waited behind each other. These lines are what traced it to the
+    // Matter bridge.
     this.ensureListener('target_temperature', async (value: number) => {
+      if (this.reportedTargets.takeEcho(value)) {
+        this.log(`[target] ${value} is the unit's own report coming back, ignored`);
+        return;
+      }
+      const started = Date.now();
+      this.log(`[target] asked for ${value}`);
       await this.command(`set target temperature to ${value}`,
         () => this.app.rinnai.setTargetTemperature(value, this.zone));
+      this.log(`[target] ${value} settled after ${Date.now() - started} ms`);
+      // The status frame that confirmed the write arrived while it was still in
+      // flight, so its sync left target_temperature alone. Catch up now.
+      this.syncFromService();
     });
 
     this.ensureListener('rt_evap_control', async (value: RinnaiEvapControl) => {

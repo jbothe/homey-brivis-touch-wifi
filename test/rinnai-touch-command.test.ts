@@ -281,3 +281,71 @@ test('a command the module cannot report back is sent once and accepted, not ret
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('a burst of setpoints writes the last one, not every one', async () => {
+  // A run of +/- presses on the dashboard arrives as one request per press. Each
+  // write takes a status frame or two to confirm and they run one at a time,
+  // so writing them all as asked built a backlog that the unit then stepped
+  // through value by value, still changing well after the last press.
+  const module_ = await startFakeModule();
+  const lines: string[] = [];
+  const rinnai = connect(module_.port, lines);
+
+  try {
+    await rinnai.init();
+
+    const presses = [22, 23, 22, 21, 22, 23, 22, 23];
+    await Promise.all(presses.map((value) => rinnai.setTargetTemperature(value, 'A')));
+
+    assert.equal(module_.read('HGOM', 'ZAO', 'SP'), '23', 'the last press should win');
+    assert.equal(rinnai.getTargetTemperature('A'), 23);
+
+    // The first press is already on its way when the rest arrive, so it goes
+    // out; everything after it collapses into the last.
+    const sent = lines.filter((line) => line.includes('Sending Command'));
+    assert.equal(sent.length, 2, sent.join('\n'));
+  } finally {
+    await rinnai.close();
+    await module_.close();
+  }
+});
+
+test('a setpoint asked for after a burst settles is still written', async () => {
+  const module_ = await startFakeModule();
+  const rinnai = connect(module_.port);
+
+  try {
+    await rinnai.init();
+
+    await Promise.all([22, 23].map((value) => rinnai.setTargetTemperature(value, 'A')));
+    await rinnai.setTargetTemperature(19, 'A');
+
+    assert.equal(module_.read('HGOM', 'ZAO', 'SP'), '19');
+  } finally {
+    await rinnai.close();
+    await module_.close();
+  }
+});
+
+test('a setpoint write reports itself in flight until it lands', async () => {
+  // The zone device holds off reporting the setpoint while this is true: the
+  // unit still holds the old value until the write lands, and reporting it put
+  // the old value back over the one just asked for.
+  const module_ = await startFakeModule();
+  const rinnai = connect(module_.port);
+
+  try {
+    await rinnai.init();
+    assert.equal(rinnai.isWritingTarget('A'), false);
+
+    const write = rinnai.setTargetTemperature(24, 'A');
+    assert.equal(rinnai.isWritingTarget('A'), true);
+    assert.equal(rinnai.isWritingTarget('B'), false, 'only the zone being written');
+
+    await write;
+    assert.equal(rinnai.isWritingTarget('A'), false);
+  } finally {
+    await rinnai.close();
+    await module_.close();
+  }
+});
