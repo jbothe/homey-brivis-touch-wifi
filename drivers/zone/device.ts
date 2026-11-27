@@ -36,6 +36,8 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
 
   private lastZoneActive: boolean | undefined;
 
+  private lastModeIds: string | undefined;
+
   // Listeners on capabilities that come and go with the mode. Homey drops a
   // capability's listener along with it, so each is re-registered on re-add.
   private readonly listenersRegistered = new Set<string>();
@@ -120,25 +122,53 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
 
   /**
    * Mode-aware on/off, mirroring how the physical wall controllers behave:
-   * - in evap on a multi-setpoint system, each zone has its own cooler, so
-   *   this toggles that zone only.
+   * - in evap on a multi-setpoint system, each zone is switched on its own.
    * - otherwise power is unit-wide, so this switches the whole system. The
    *   sibling zone devices reflect the change via the app's fan-out.
+   *
+   * The evap zone switch (GSO.ZxUE) only picks which zones get air; the cooler
+   * itself runs off GSO.SW, and the module won't take a ZxUE write while it's
+   * off. So on starts the cooler first and then the zone, and switching off
+   * the last zone that's on stops the cooler rather than
+   * leaving the fan running with every zone closed.
    */
   private async setPower(value: boolean): Promise<void> {
-    if (this.usesZoneSwitch) {
-      await this.command(`turn zone ${value ? 'on' : 'off'}`,
-        () => this.app.rinnai.setUserEnabled(value, this.zone));
-    } else {
+    if (!this.usesZoneSwitch) {
       await this.command(`turn system ${value ? 'on' : 'off'}`,
         () => this.app.rinnai.setOn(value));
+      return;
+    }
+
+    const { rinnai } = this.app;
+    if (value) {
+      // Cooler first: the module ignores ZxUE writes while it's off, so the
+      // zone write went unconfirmed three times and the cooler never started.
+      if (!rinnai.isOn) {
+        await this.command('turn system on', () => rinnai.setOn(true));
+      }
+      await this.command('turn zone on', () => rinnai.setUserEnabled(true, this.zone));
+      return;
+    }
+
+    const othersOn = rinnai.controllers
+      .some((zone) => zone !== this.zone && rinnai.getUserEnabled(zone));
+    if (rinnai.isOn && !othersOn) {
+      await this.command('turn system off', () => rinnai.setOn(false));
+    } else {
+      await this.command('turn zone off', () => rinnai.setUserEnabled(false, this.zone));
     }
   }
 
-  /** The read side of setPower(): what `onoff` reports. */
+  /**
+   * The read side of setPower(): what `onoff` reports. An evap zone is on only
+   * while the cooler is too - a zone switched on with the cooler off is
+   * getting no air, and showing it as on made "on" a no-op.
+   */
   private get powerState(): boolean {
     const { rinnai } = this.app;
-    return this.usesZoneSwitch ? rinnai.getUserEnabled(this.zone) : rinnai.isOn;
+    return this.usesZoneSwitch
+      ? rinnai.isOn && rinnai.getUserEnabled(this.zone)
+      : rinnai.isOn;
   }
 
   /**
@@ -164,6 +194,31 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
     } catch (err) {
       this.error('Failed to set up thermostat_mode', err);
     }
+  }
+
+  /**
+   * Narrows thermostat_mode to the modes the module says are fitted
+   * (SYST.AVM), so a heat + evap system isn't offered Cool. Not done in
+   * ensureThermostatMode(): onInit() can run before the app has connected and
+   * read them. The current mode is always kept, so the value set below can't
+   * be rejected if the module reports a mode it claims isn't fitted, and with
+   * nothing reported as fitted the full list stays.
+   */
+  private syncModeOptions(): void {
+    const { rinnai } = this.app;
+    const fitted: Record<RinnaiMode, boolean> = {
+      heat: rinnai.hasHeater, cool: rinnai.hasCooler, evap: rinnai.hasEvaporative,
+    };
+    const anyFitted = Object.values(fitted).some(Boolean);
+    const { values } = this.driver.manifest.capabilitiesOptions.thermostat_mode;
+    const kept = values.filter(({ id }: { id: string }) => !anyFitted
+      || id === 'off' || id === rinnai.mode || fitted[id as RinnaiMode]);
+
+    const ids = kept.map(({ id }: { id: string }) => id).join(',');
+    if (this.lastModeIds === ids) return;
+    this.lastModeIds = ids;
+    this.setCapabilityOptions('thermostat_mode', { values: kept })
+      .catch((err) => this.error(err));
   }
 
   syncFromService(): void {
@@ -224,6 +279,7 @@ class ZoneDevice extends Homey.Device implements RinnaiSyncableDevice {
     // Derived from the same state as onoff so the two can't disagree - see the
     // listener in onInit(). Left alone until the mode is known.
     if (rinnai.mode !== undefined && this.hasCapability('thermostat_mode')) {
+      this.syncModeOptions();
       this.setCapabilityValue('thermostat_mode', on ? rinnai.mode : 'off').catch((err) => this.error(err));
     }
 
